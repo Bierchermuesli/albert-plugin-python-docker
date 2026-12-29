@@ -96,7 +96,16 @@ class Plugin(PluginInstance, GeneratorQueryHandler):
         self._notifications = []  # keep references, a collected Notification is dismissed
 
     def synopsis(self, query):
-        return "<project|container> | @<project> [container] | img <tag> | stop all"
+        """The hint for what is being typed. Albert drops it if it does not fit next to the
+        completion of the selected item."""
+        query = query.strip()
+        if not query:
+            return "<name> | @<project> | img | stop all"
+        if query.startswith("@"):
+            return "@<project> [container]"
+        if query == "img" or query.startswith("img "):
+            return "img [tag]"
+        return ""
 
     def defaultTrigger(self):
         return "d "
@@ -196,6 +205,7 @@ class Plugin(PluginInstance, GeneratorQueryHandler):
             text=f"Stop all running containers ({len(running)})",
             subtext="Projects and standalone containers",
             icon_factory=lambda: self._icon(False, "⏹️"),
+            input_action_text="stop all",
             actions=[Action("stop-all", "Stop all", lambda: self._stop_all(running))],
         )
 
@@ -287,7 +297,8 @@ class Plugin(PluginInstance, GeneratorQueryHandler):
 
     # ---- items ---------------------------------------------------------------------------------
 
-    def _project_item(self, project: Project):
+    def _project_item(self, project: Project, completion=""):
+        """completion: what Tab puts after the trigger; empty shows only the synopsis."""
         states = ", ".join(f"{n} {st}" for st, n in sorted(project.states.items()))
         where = ", ".join(project.files) or project.working_dir or ""
         actions = []
@@ -325,10 +336,10 @@ class Plugin(PluginInstance, GeneratorQueryHandler):
             subtext=f"{states} · {where}",
             icon_factory=lambda: self._project_icon(project),
             actions=actions,
-            input_action_text=f"@{project.name} ",
+            input_action_text=completion,
         )
 
-    def _container_item(self, c: Container, projects):
+    def _container_item(self, c: Container, projects, completion=""):
         if c.state == "paused":
             actions = [Action("unpause", "Unpause container", self._container_op(c, "unpause")),
                        Action("stop", "Stop container", self._container_op(c, "stop"))]
@@ -363,7 +374,7 @@ class Plugin(PluginInstance, GeneratorQueryHandler):
             subtext=f"{prefix}{c.status}",
             icon_factory=lambda: self._container_icon(c),
             actions=actions,
-            input_action_text=f"@{c.project} " if c.project else c.name,
+            input_action_text=completion,
         )
 
     def _image_items(self, query):
@@ -375,6 +386,8 @@ class Plugin(PluginInstance, GeneratorQueryHandler):
                         id=image.short_id,
                         text=", ".join(image.tags) or image.short_id,
                         subtext="Image: %s" % image.id,
+                        input_action_text=(f"img {(image.tags or [image.short_id])[0]}"
+                                           if query else ""),
                         icon_factory=lambda: Icon.composed(Icon.image(self.icon_blue),
                                                            Icon.grapheme("💿")),
                         actions=[Action("rmi", "Remove image", lambda i=image: i.remove())]
@@ -394,6 +407,7 @@ class Plugin(PluginInstance, GeneratorQueryHandler):
                     id='except',
                     text="Failed starting docker client",
                     subtext=str(e),
+                    input_action_text="",
                     icon_factory=lambda: self._icon(True, "⚠️")
                 ), 0)]
 
@@ -418,11 +432,13 @@ class Plugin(PluginInstance, GeneratorQueryHandler):
                             items.append(RankItem(self._container_item(c, projects),
                                                   0.9 if c.running else 0.5))
                         elif m := matcher.match(c.name, c.service or ""):
-                            items.append(RankItem(self._container_item(c, projects), m))
+                            items.append(RankItem(
+                                self._container_item(c, projects, f"@{name} {c.name}"), m))
                     return items
                 # Still typing the project name: complete it
                 matcher = Matcher(name)
-                return [RankItem(self._project_item(project), m)
+                return [RankItem(self._project_item(
+                            project, f"@{project.name} " if name else ""), m)
                         for project in projects.values() if (m := matcher.match(project.name))]
 
             # Empty query: projects (running first) and containers outside any project
@@ -439,9 +455,10 @@ class Plugin(PluginInstance, GeneratorQueryHandler):
             items = []
             if any(c.running for c in containers) and (m := matcher.match("stop all")):
                 items.append(RankItem(self._stop_all_item(containers), m))
-            items += [RankItem(self._project_item(project), m)
+            items += [RankItem(self._project_item(project, f"@{project.name} "), m)
                      for project in projects.values() if (m := matcher.match(project.name))]
-            items += [RankItem(self._container_item(c, projects), m)
+            items += [RankItem(self._container_item(
+                          c, projects, f"@{c.project} {c.name}" if c.project else c.name), m)
                       for c in containers
                       if (m := matcher.match(c.name, c.service or ""))]
             return items

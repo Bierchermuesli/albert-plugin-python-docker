@@ -204,12 +204,13 @@ class Plugin(PluginInstance, GeneratorQueryHandler):
         n.send()
         self._notifications = self._notifications[-4:] + [n]
 
-    def _run_bg(self, name, op, fn):
-        """Runs fn in a thread, invalidates the cache and notifies about the outcome."""
+    def _run_bg(self, name, op, fn, done=None):
+        """Runs fn in a thread, invalidates the cache and notifies about the outcome (done or
+        the past tense of op)."""
         def run():
             try:
                 fn()
-                self._notify(name, PAST.get(op, f"{op} done"))
+                self._notify(name, done or PAST.get(op, f"{op} done"))
             except Exception as e:
                 warning(f"{name}: {op}: {e}")
                 self._notify(f"{name}: {op} failed", str(e))
@@ -235,7 +236,7 @@ class Plugin(PluginInstance, GeneratorQueryHandler):
                 cmd += ["--project-directory", project.working_dir]
         return cmd + list(args)
 
-    def _compose_op(self, project: Project, *args):
+    def _compose_op(self, project: Project, *args, done=None):
         cmd = self._compose_cmd(project, *args, with_files=args[0] == "up")
 
         def run():
@@ -244,7 +245,32 @@ class Plugin(PluginInstance, GeneratorQueryHandler):
                 raise RuntimeError(p.stderr.strip().splitlines()[-1] if p.stderr.strip()
                                    else f"exit code {p.returncode}")
 
-        return lambda: self._run_bg(project.name, args[0], run)
+        return lambda: self._run_bg(project.name, args[0], run, done)
+
+    def _down_actions(self, project: Project):
+        """Projects are found by their containers, so a removed one is not listed anymore. The
+        notification tells where to start it again."""
+        where = ", ".join(project.files) or project.working_dir or "unknown"
+        return [
+            Action("down", "Remove containers and networks (down)",
+                   self._compose_op(project, "down", done=f"Removed. Compose file: {where}")),
+            Action("down-images", "Remove containers, networks and images (down --rmi all)",
+                   self._compose_op(project, "down", "--rmi", "all",
+                                    done=f"Removed with images. Compose file: {where}")),
+            Action("down-volumes", "Remove containers, networks and volumes… (down -v)",
+                   self._terminal(self._down_volumes_script(project))),
+        ]
+
+    def _down_volumes_script(self, project: Project) -> str:
+        """Deleted volumes are gone for good, so list them and ask for the project name."""
+        name = shlex.quote(project.name)
+        label = shlex.quote(f"label={COMPOSE_PROJECT}={project.name}")
+        down = shlex.join(self._compose_cmd(project, "down", "--volumes"))
+        script = (f"echo 'Volumes that will be deleted, plus anonymous ones:'; "
+                  f"docker volume ls --filter {label}; echo; "
+                  f"printf 'Type the project name (%s) to delete them: ' {name}; read -r answer; "
+                  f'if [ "$answer" = {name} ]; then {down}; else echo Cancelled; fi')
+        return shlex.join(["sh", "-c", script])  # the user's shell may not be POSIX
 
     def _project_containers_op(self, project: Project, op):
         """Runs op on the project'project containers that are in a matching state."""
@@ -291,6 +317,7 @@ class Plugin(PluginInstance, GeneratorQueryHandler):
                                   self._terminal("true", project.working_dir)))
             actions.append(Action("copy-dir", "Copy project directory",
                                   lambda d=project.working_dir: setClipboardText(d)))
+        actions += self._down_actions(project)
 
         return StandardItem(
             id=f"project:{project.name}",
